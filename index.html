@@ -1,0 +1,925 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MECH CLASH - 像素机甲对决</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            background: #0a0a12;
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: monospace;
+            overflow: hidden;
+        }
+
+        #gameContainer {
+            position: relative;
+            border: 4px solid #333;
+            box-shadow: 
+                0 0 20px rgba(0, 206, 209, 0.3),
+                0 0 40px rgba(0, 206, 209, 0.1),
+                inset 0 0 60px rgba(0, 0, 0, 0.5);
+            border-radius: 8px;
+        }
+
+        #gameCanvas {
+            display: block;
+            image-rendering: pixelated;
+            image-rendering: crisp-edges;
+        }
+
+        #scanlines {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            background: repeating-linear-gradient(
+                0deg,
+                rgba(0, 0, 0, 0.15),
+                rgba(0, 0, 0, 0.15) 1px,
+                transparent 1px,
+                transparent 2px
+            );
+            border-radius: 4px;
+        }
+
+        #crtOverlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            background: radial-gradient(
+                ellipse at center,
+                transparent 0%,
+                rgba(0, 0, 0, 0.2) 90%,
+                rgba(0, 0, 0, 0.4) 100%
+            );
+            border-radius: 4px;
+        }
+    </style>
+</head>
+<body>
+    <div id="gameContainer">
+        <canvas id="gameCanvas" width="960" height="540"></canvas>
+        <div id="scanlines"></div>
+        <div id="crtOverlay"></div>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+
+        const PIXEL_SIZE = 4;
+        const GRAVITY = 0.6;
+        const FRICTION = 0.85;
+
+        const COLORS = {
+            RED: {
+                primary: '#8B0000',
+                secondary: '#FF4500',
+                accent: '#FFD700',
+                highlight: '#FF6347',
+                dark: '#4A0000',
+                glow: '#FF6347'
+            },
+            BLUE: {
+                primary: '#00008B',
+                secondary: '#4169E1',
+                accent: '#C0C0C0',
+                highlight: '#00CED1',
+                dark: '#00004B',
+                glow: '#00CED1'
+            }
+        };
+
+        const GAME_STATES = {
+            MENU: 'menu',
+            PLAYING: 'playing',
+            GAME_OVER: 'gameOver'
+        };
+
+        let gameState = GAME_STATES.MENU;
+        let winner = null;
+        let menuBlink = 0;
+        let gameTime = 99;
+
+        const keys = {};
+        const particles = [];
+        const damageNumbers = [];
+        const missiles = [];
+
+        const platforms = [
+            { x: 80, y: 400, width: 200, height: 20 },
+            { x: 680, y: 400, width: 200, height: 20 },
+            { x: 280, y: 320, width: 400, height: 20 },
+            { x: 280, y: 480, width: 400, height: 20 }
+        ];
+
+        class Player {
+            constructor(x, y, isPlayer1) {
+                this.x = x;
+                this.y = y;
+                this.width = 64;
+                this.height = 80;
+                this.velocityX = 0;
+                this.velocityY = 0;
+                this.speed = 4;
+                this.jumpForce = 14;
+                this.isGrounded = false;
+                this.facingRight = isPlayer1;
+                this.isPlayer1 = isPlayer1;
+                this.health = 100;
+                this.maxHealth = 100;
+                this.isAttacking = false;
+                this.isDefending = false;
+                this.isHurt = false;
+                this.attackFrame = 0;
+                this.attackCooldown = 0;
+                this.defendCooldown = 0;
+                this.defendDuration = 0;
+                this.specialCooldown = 0;
+                this.hurtTimer = 0;
+                this.animationFrame = 0;
+                this.animationTimer = 0;
+                this.idleOffset = 0;
+                this.walkCycle = 0;
+                this.colors = isPlayer1 ? COLORS.RED : COLORS.BLUE;
+                this.name = isPlayer1 ? '烈焰雷霆' : '寒冰守卫';
+            }
+
+            update(deltaTime) {
+                const moveLeft = this.isPlayer1 ? keys['KeyA'] : keys['ArrowLeft'];
+                const moveRight = this.isPlayer1 ? keys['KeyD'] : keys['ArrowRight'];
+                const jump = this.isPlayer1 ? keys['KeyW'] : keys['ArrowUp'];
+                const attack = this.isPlayer1 ? keys['KeyJ'] : keys['Digit1'];
+                const defend = this.isPlayer1 ? keys['KeyK'] : keys['Digit2'];
+                const special = this.isPlayer1 ? keys['KeyL'] : keys['Digit3'];
+
+                if (moveLeft) {
+                    this.velocityX -= this.speed * 0.3;
+                    this.facingRight = false;
+                    this.walkCycle += 0.2;
+                }
+                if (moveRight) {
+                    this.velocityX += this.speed * 0.3;
+                    this.facingRight = true;
+                    this.walkCycle += 0.2;
+                }
+
+                this.velocityX *= FRICTION;
+                this.velocityX = Math.max(-this.speed, Math.min(this.speed, this.velocityX));
+
+                if (jump && this.isGrounded) {
+                    this.velocityY = -this.jumpForce;
+                    this.isGrounded = false;
+                    emitParticles(this.x + this.width / 2, this.y + this.height, 8, this.colors.secondary);
+                }
+
+                if (attack && this.attackCooldown <= 0 && !this.isAttacking) {
+                    this.isAttacking = true;
+                    this.attackFrame = 0;
+                    this.attackCooldown = 30;
+                }
+
+                if (this.isAttacking) {
+                    this.attackFrame++;
+                    if (this.attackFrame >= 15) {
+                        this.isAttacking = false;
+                        this.attackFrame = 0;
+                    }
+                }
+
+                if (defend && this.defendCooldown <= 0 && !this.isDefending) {
+                    this.isDefending = true;
+                    this.defendDuration = 45;
+                    emitParticles(this.x + this.width / 2, this.y + this.height / 2, 10, this.colors.highlight);
+                }
+
+                if (this.isDefending) {
+                    this.defendDuration--;
+                    if (this.defendDuration <= 0) {
+                        this.isDefending = false;
+                        this.defendCooldown = 60;
+                    }
+                }
+
+                if (special && this.specialCooldown <= 0) {
+                    this.fireMissile();
+                    this.specialCooldown = 90;
+                }
+
+                this.velocityY += GRAVITY;
+
+                this.x += this.velocityX;
+                this.y += this.velocityY;
+
+                this.isGrounded = false;
+                for (const platform of platforms) {
+                    if (this.velocityY >= 0 &&
+                        this.x + this.width > platform.x &&
+                        this.x < platform.x + platform.width &&
+                        this.y + this.height >= platform.y &&
+                        this.y + this.height <= platform.y + platform.height + this.velocityY) {
+                        this.y = platform.y - this.height;
+                        this.velocityY = 0;
+                        this.isGrounded = true;
+                    }
+                }
+
+                if (this.x < 0) this.x = 0;
+                if (this.x + this.width > canvas.width) this.x = canvas.width - this.width;
+                if (this.y + this.height > canvas.height) {
+                    this.y = canvas.height - this.height;
+                    this.velocityY = 0;
+                    this.isGrounded = true;
+                }
+
+                if (this.attackCooldown > 0) this.attackCooldown--;
+                if (this.defendCooldown > 0) this.defendCooldown--;
+                if (this.specialCooldown > 0) this.specialCooldown--;
+                if (this.hurtTimer > 0) this.hurtTimer--;
+
+                this.idleOffset = Math.sin(Date.now() / 300) * 2;
+            }
+
+            fireMissile() {
+                missiles.push({
+                    x: this.x + (this.facingRight ? this.width : 0),
+                    y: this.y + 30,
+                    vx: this.facingRight ? 12 : -12,
+                    owner: this,
+                    life: 60
+                });
+                emitParticles(this.x + (this.facingRight ? this.width : 0), this.y + 30, 5, this.colors.glow);
+            }
+
+            takeDamage(amount, fromX) {
+                if (this.isDefending) {
+                    amount = Math.floor(amount * 0.3);
+                    emitParticles(this.x + this.width / 2, this.y + this.height / 2, 8, this.colors.highlight);
+                    screenShake(3, 5);
+                } else {
+                    this.hurtTimer = 15;
+                    screenShake(6, 10);
+                    emitParticles(this.x + this.width / 2, this.y + this.height / 2, 12, '#FFFFFF');
+                }
+
+                this.health -= amount;
+                damageNumbers.push({
+                    x: this.x + this.width / 2,
+                    y: this.y,
+                    value: amount,
+                    life: 40,
+                    vy: -3
+                });
+
+                if (this.health <= 0) {
+                    this.health = 0;
+                    gameState = GAME_STATES.GAME_OVER;
+                    winner = this.isPlayer1 ? 2 : 1;
+                    emitParticles(this.x + this.width / 2, this.y + this.height / 2, 30, this.colors.accent);
+                }
+            }
+
+            checkAttackHit(other) {
+                if (!this.isAttacking || this.attackFrame < 5 || this.attackFrame > 10) return false;
+                if (this.attackHitThisSwing) return false;
+
+                const attackX = this.facingRight ? this.x + this.width : this.x - 40;
+                const hitbox = {
+                    x: attackX,
+                    y: this.y + 15,
+                    width: 40,
+                    height: 50
+                };
+
+                const otherBox = {
+                    x: other.x,
+                    y: other.y,
+                    width: other.width,
+                    height: other.height
+                };
+
+                if (checkCollision(hitbox, otherBox)) {
+                    this.attackHitThisSwing = true;
+                    return true;
+                }
+                return false;
+            }
+
+            render() {
+                if (this.attackHitThisSwing === undefined) this.attackHitThisSwing = false;
+
+                ctx.save();
+                const centerX = this.x + this.width / 2;
+                const centerY = this.y + this.height / 2;
+                ctx.translate(centerX, centerY);
+                if (!this.facingRight) ctx.scale(-1, 1);
+                ctx.translate(-this.width / 2, -this.height / 2);
+
+                const offsetY = this.isGrounded && Math.abs(this.velocityX) < 0.5 ? this.idleOffset : 0;
+
+                if (this.hurtTimer > 0 && this.hurtTimer % 4 < 2) {
+                    ctx.globalAlpha = 0.5;
+                }
+
+                this.drawLegs(offsetY);
+                this.drawTorso(offsetY);
+                this.drawArms(offsetY);
+                this.drawHead(offsetY);
+
+                if (this.isDefending) {
+                    this.drawShield();
+                }
+
+                ctx.restore();
+            }
+
+            drawLegs(offsetY) {
+                const c = this.colors;
+                const walkOffset = Math.sin(this.walkCycle) * 4;
+                const legWidth = 12;
+                const legHeight = 28;
+
+                ctx.fillStyle = c.dark;
+                ctx.fillRect(12, 52 + offsetY, legWidth, legHeight);
+                ctx.fillRect(40, 52 + offsetY, legWidth, legHeight);
+
+                ctx.fillStyle = c.primary;
+                ctx.fillRect(12, 52 + offsetY, legWidth - 2, legHeight);
+                ctx.fillRect(40, 52 + offsetY, legWidth - 2, legHeight);
+
+                ctx.fillStyle = c.accent;
+                ctx.fillRect(12, 76 + offsetY, legWidth + 2, 4);
+                ctx.fillRect(40, 76 + offsetY, legWidth + 2, 4);
+            }
+
+            drawTorso(offsetY) {
+                const c = this.colors;
+                ctx.fillStyle = c.primary;
+                ctx.fillRect(8, 24 + offsetY, 48, 32);
+
+                ctx.fillStyle = c.secondary;
+                ctx.fillRect(12, 28 + offsetY, 40, 24);
+
+                ctx.fillStyle = c.dark;
+                ctx.fillRect(16, 32 + offsetY, 32, 16);
+
+                ctx.fillStyle = c.accent;
+                ctx.fillRect(20, 36 + offsetY, 8, 8);
+                ctx.fillRect(36, 36 + offsetY, 8, 8);
+
+                ctx.fillStyle = c.secondary;
+                ctx.fillRect(8, 20 + offsetY, 12, 8);
+                ctx.fillRect(44, 20 + offsetY, 12, 8);
+
+                ctx.fillStyle = c.accent;
+                ctx.fillRect(10, 22 + offsetY, 8, 4);
+                ctx.fillRect(46, 22 + offsetY, 8, 4);
+            }
+
+            drawArms(offsetY) {
+                const c = this.colors;
+                const attackExtend = this.isAttacking ? Math.sin(this.attackFrame / 15 * Math.PI) * 20 : 0;
+
+                ctx.fillStyle = c.dark;
+                ctx.fillRect(0, 28 + offsetY, 10, 24);
+                ctx.fillRect(54, 28 + offsetY, 10, 24);
+
+                ctx.fillStyle = c.primary;
+                ctx.fillRect(0, 28 + offsetY, 8, 20);
+                ctx.fillRect(56, 28 + offsetY, 8, 20);
+
+                ctx.fillStyle = c.accent;
+                ctx.fillRect(0, 44 + offsetY, 10, 8);
+                ctx.fillRect(54, 44 + offsetY, 10, 8);
+
+                if (this.isAttacking) {
+                    ctx.fillStyle = c.highlight;
+                    ctx.fillRect(60 + attackExtend, 28 + offsetY, 24, 16);
+                    ctx.fillStyle = c.accent;
+                    ctx.fillRect(80 + attackExtend, 32 + offsetY, 8, 8);
+                }
+            }
+
+            drawHead(offsetY) {
+                const c = this.colors;
+                ctx.fillStyle = c.primary;
+                ctx.fillRect(16, 4 + offsetY, 32, 20);
+
+                ctx.fillStyle = c.secondary;
+                ctx.fillRect(20, 8 + offsetY, 24, 12);
+
+                ctx.fillStyle = c.highlight;
+                ctx.fillRect(22, 10 + offsetY, 8, 8);
+                ctx.fillRect(34, 10 + offsetY, 8, 8);
+
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(24, 12 + offsetY, 4, 4);
+                ctx.fillRect(36, 12 + offsetY, 4, 4);
+
+                ctx.fillStyle = c.dark;
+                ctx.fillRect(14, 0 + offsetY, 4, 8);
+                ctx.fillRect(46, 0 + offsetY, 4, 8);
+
+                ctx.fillStyle = c.accent;
+                ctx.fillRect(15, 2 + offsetY, 2, 4);
+                ctx.fillRect(47, 2 + offsetY, 2, 4);
+            }
+
+            drawShield() {
+                const c = this.colors;
+                const pulse = Math.sin(Date.now() / 100) * 0.3 + 0.7;
+
+                ctx.strokeStyle = c.highlight;
+                ctx.lineWidth = 4;
+                ctx.globalAlpha = 0.6 * pulse;
+                ctx.beginPath();
+                ctx.arc(this.width / 2, this.height / 2, 50, -Math.PI * 0.7, Math.PI * 0.7);
+                ctx.stroke();
+
+                ctx.fillStyle = c.highlight;
+                ctx.globalAlpha = 0.2 * pulse;
+                ctx.fill();
+
+                ctx.globalAlpha = 1;
+            }
+        }
+
+        const player1 = new Player(150, 300, true);
+        const player2 = new Player(750, 300, false);
+
+        let shakeIntensity = 0;
+        let shakeDuration = 0;
+
+        function screenShake(intensity, duration) {
+            shakeIntensity = intensity;
+            shakeDuration = duration;
+        }
+
+        function checkCollision(rect1, rect2) {
+            return rect1.x < rect2.x + rect2.width &&
+                   rect1.x + rect1.width > rect2.x &&
+                   rect1.y < rect2.y + rect2.height &&
+                   rect1.y + rect1.height > rect2.y;
+        }
+
+        function emitParticles(x, y, count, color) {
+            for (let i = 0; i < count; i++) {
+                particles.push({
+                    x: x,
+                    y: y,
+                    vx: (Math.random() - 0.5) * 10,
+                    vy: (Math.random() - 0.5) * 10 - 3,
+                    life: 30 + Math.random() * 20,
+                    color: color,
+                    size: 3 + Math.random() * 4
+                });
+            }
+        }
+
+        function updateParticles() {
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.vy += 0.3;
+                p.life--;
+                if (p.life <= 0) {
+                    particles.splice(i, 1);
+                }
+            }
+        }
+
+        function renderParticles() {
+            for (const p of particles) {
+                ctx.fillStyle = p.color;
+                ctx.globalAlpha = p.life / 50;
+                ctx.fillRect(Math.floor(p.x), Math.floor(p.y), p.size, p.size);
+            }
+            ctx.globalAlpha = 1;
+        }
+
+        function updateMissiles() {
+            for (let i = missiles.length - 1; i >= 0; i--) {
+                const m = missiles[i];
+                m.x += m.vx;
+                m.life--;
+
+                emitParticles(m.x, m.y, 1, m.owner.colors.glow);
+
+                const target = m.owner === player1 ? player2 : player1;
+                if (checkCollision(
+                    { x: m.x - 8, y: m.y - 8, width: 16, height: 16 },
+                    { x: target.x, y: target.y, width: target.width, height: target.height }
+                )) {
+                    target.takeDamage(25, m.x);
+                    emitParticles(m.x, m.y, 15, m.owner.colors.glow);
+                    screenShake(10, 15);
+                    missiles.splice(i, 1);
+                    continue;
+                }
+
+                if (m.life <= 0 || m.x < 0 || m.x > canvas.width) {
+                    missiles.splice(i, 1);
+                }
+            }
+        }
+
+        function renderMissiles() {
+            for (const m of missiles) {
+                const c = m.owner.colors;
+                ctx.fillStyle = c.glow;
+                ctx.fillRect(m.x - 8, m.y - 4, 16, 8);
+
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(m.x - 4, m.y - 2, 8, 4);
+
+                const trailDir = m.vx > 0 ? -1 : 1;
+                ctx.fillStyle = c.highlight;
+                ctx.globalAlpha = 0.6;
+                ctx.fillRect(m.x + trailDir * 8, m.y - 2, 6, 4);
+                ctx.globalAlpha = 1;
+            }
+        }
+
+        function updateDamageNumbers() {
+            for (let i = damageNumbers.length - 1; i >= 0; i--) {
+                const d = damageNumbers[i];
+                d.y += d.vy;
+                d.vy += 0.1;
+                d.life--;
+                if (d.life <= 0) {
+                    damageNumbers.splice(i, 1);
+                }
+            }
+        }
+
+        function renderDamageNumbers() {
+            for (const d of damageNumbers) {
+                ctx.fillStyle = '#FF0000';
+                ctx.globalAlpha = d.life / 40;
+                ctx.font = 'bold 20px monospace';
+                ctx.textAlign = 'center';
+                ctx.fillText(`-${d.value}`, d.x, d.y);
+            }
+            ctx.globalAlpha = 1;
+        }
+
+        function drawPixelText(text, x, y, scale = 2, color = '#FFFFFF') {
+            const charMap = {
+                'A': [[0,1,1,0],[1,0,0,1],[1,1,1,1],[1,0,0,1],[1,0,0,1]],
+                'B': [[1,1,1,0],[1,0,0,1],[1,1,1,0],[1,0,0,1],[1,1,1,0]],
+                'C': [[0,1,1,1],[1,0,0,0],[1,0,0,0],[1,0,0,0],[0,1,1,1]],
+                'D': [[1,1,1,0],[1,0,0,1],[1,0,0,1],[1,0,0,1],[1,1,1,0]],
+                'E': [[1,1,1,1],[1,0,0,0],[1,1,1,0],[1,0,0,0],[1,1,1,1]],
+                'F': [[1,1,1,1],[1,0,0,0],[1,1,1,0],[1,0,0,0],[1,0,0,0]],
+                'G': [[0,1,1,1],[1,0,0,0],[1,0,1,1],[1,0,0,1],[0,1,1,0]],
+                'H': [[1,0,0,1],[1,0,0,1],[1,1,1,1],[1,0,0,1],[1,0,0,1]],
+                'I': [[1,1,1],[0,1,0],[0,1,0],[0,1,0],[1,1,1]],
+                'J': [[0,0,1],[0,0,1],[0,0,1],[1,0,1],[0,1,0]],
+                'K': [[1,0,0,1],[1,0,1,0],[1,1,0,0],[1,0,1,0],[1,0,0,1]],
+                'L': [[1,0,0,0],[1,0,0,0],[1,0,0,0],[1,0,0,0],[1,1,1,1]],
+                'M': [[1,0,0,0,1],[1,1,0,1,1],[1,0,1,0,1],[1,0,0,0,1],[1,0,0,0,1]],
+                'N': [[1,0,0,1],[1,1,0,1],[1,0,1,1],[1,0,0,1],[1,0,0,1]],
+                'O': [[0,1,1,0],[1,0,0,1],[1,0,0,1],[1,0,0,1],[0,1,1,0]],
+                'P': [[1,1,1,0],[1,0,0,1],[1,1,1,0],[1,0,0,0],[1,0,0,0]],
+                'Q': [[0,1,1,0],[1,0,0,1],[1,0,0,1],[1,0,1,0],[0,1,0,1]],
+                'R': [[1,1,1,0],[1,0,0,1],[1,1,1,0],[1,0,1,0],[1,0,0,1]],
+                'S': [[0,1,1,1],[1,0,0,0],[0,1,1,0],[0,0,0,1],[1,1,1,0]],
+                'T': [[1,1,1,1,1],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0]],
+                'U': [[1,0,0,1],[1,0,0,1],[1,0,0,1],[1,0,0,1],[0,1,1,0]],
+                'V': [[1,0,0,0,1],[1,0,0,0,1],[0,1,0,1,0],[0,1,0,1,0],[0,0,1,0,0]],
+                'W': [[1,0,0,0,1],[1,0,0,0,1],[1,0,1,0,1],[1,1,0,1,1],[1,0,0,0,1]],
+                'X': [[1,0,0,1],[1,0,0,1],[0,1,1,0],[1,0,0,1],[1,0,0,1]],
+                'Y': [[1,0,0,0,1],[0,1,0,1,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0]],
+                'Z': [[1,1,1,1],[0,0,1,0],[0,1,0,0],[1,0,0,0],[1,1,1,1]],
+                '0': [[0,1,1,0],[1,0,0,1],[1,0,0,1],[1,0,0,1],[0,1,1,0]],
+                '1': [[0,1,0],[1,1,0],[0,1,0],[0,1,0],[1,1,1]],
+                '2': [[0,1,1,0],[1,0,0,1],[0,0,1,0],[0,1,0,0],[1,1,1,1]],
+                '3': [[1,1,1,0],[0,0,0,1],[0,1,1,0],[0,0,0,1],[1,1,1,0]],
+                '4': [[1,0,0,1],[1,0,0,1],[1,1,1,1],[0,0,0,1],[0,0,0,1]],
+                '5': [[1,1,1,1],[1,0,0,0],[1,1,1,0],[0,0,0,1],[1,1,1,0]],
+                '6': [[0,1,1,0],[1,0,0,0],[1,1,1,0],[1,0,0,1],[0,1,1,0]],
+                '7': [[1,1,1,1],[0,0,0,1],[0,0,1,0],[0,1,0,0],[0,1,0,0]],
+                '8': [[0,1,1,0],[1,0,0,1],[0,1,1,0],[1,0,0,1],[0,1,1,0]],
+                '9': [[0,1,1,0],[1,0,0,1],[0,1,1,1],[0,0,0,1],[0,1,1,0]],
+                ' ': [[0,0,0],[0,0,0],[0,0,0],[0,0,0],[0,0,0]],
+                ':': [[0],[1],[0],[1],[0]],
+                '-': [[0,0,0],[0,0,0],[1,1,1],[0,0,0],[0,0,0]],
+                '!': [[1],[1],[1],[0],[1]]
+            };
+
+            ctx.fillStyle = color;
+            let offsetX = 0;
+            for (const char of text.toUpperCase()) {
+                const charData = charMap[char];
+                if (charData) {
+                    for (let row = 0; row < charData.length; row++) {
+                        for (let col = 0; col < charData[row].length; col++) {
+                            if (charData[row][col]) {
+                                ctx.fillRect(
+                                    x + offsetX + col * scale,
+                                    y + row * scale,
+                                    scale,
+                                    scale
+                                );
+                            }
+                        }
+                    }
+                    offsetX += (charData[0].length + 1) * scale;
+                }
+            }
+        }
+
+        function renderBackground() {
+            const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
+            gradient.addColorStop(0, '#0a0a1a');
+            gradient.addColorStop(0.5, '#1a1a2e');
+            gradient.addColorStop(1, '#16213e');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            ctx.fillStyle = '#0f1525';
+            for (let i = 0; i < 12; i++) {
+                const x = i * 100 - 50;
+                const height = 80 + Math.sin(i * 0.7) * 40;
+                ctx.fillRect(x, 150 - height, 60, height);
+                ctx.fillRect(x + 20, 150 - height - 20, 20, 20);
+            }
+
+            ctx.fillStyle = '#1a2030';
+            for (let i = 0; i < 8; i++) {
+                const x = i * 150 + 30;
+                const height = 60 + Math.cos(i * 0.5) * 30;
+                ctx.fillRect(x, 220 - height, 50, height);
+            }
+
+            ctx.fillStyle = '#2a3040';
+            for (let i = 0; i < 6; i++) {
+                const x = i * 200 + 80;
+                const height = 40 + Math.sin(i * 0.8) * 20;
+                ctx.fillRect(x, 280 - height, 80, height);
+            }
+        }
+
+        function renderPlatforms() {
+            for (const platform of platforms) {
+                const gradient = ctx.createLinearGradient(
+                    platform.x, platform.y,
+                    platform.x, platform.y + platform.height
+                );
+                gradient.addColorStop(0, '#4a5568');
+                gradient.addColorStop(1, '#2d3748');
+                ctx.fillStyle = gradient;
+                ctx.fillRect(platform.x, platform.y, platform.width, platform.height);
+
+                ctx.fillStyle = '#718096';
+                ctx.fillRect(platform.x, platform.y, platform.width, 4);
+
+                ctx.fillStyle = '#1a202c';
+                for (let i = 0; i < platform.width; i += 20) {
+                    ctx.fillRect(platform.x + i, platform.y + platform.height - 4, 10, 4);
+                }
+
+                ctx.strokeStyle = '#a0aec0';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(platform.x, platform.y, platform.width, platform.height);
+            }
+        }
+
+        function renderHUD() {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+            ctx.fillRect(0, 0, canvas.width, 80);
+
+            ctx.strokeStyle = '#00CED1';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(10, 10, 250, 30);
+            ctx.strokeRect(canvas.width - 260, 10, 250, 30);
+
+            ctx.fillStyle = '#1a1a2e';
+            ctx.fillRect(12, 12, 246, 26);
+            ctx.fillRect(canvas.width - 258, 12, 246, 26);
+
+            const healthWidth1 = (player1.health / player1.maxHealth) * 240;
+            const healthWidth2 = (player2.health / player2.maxHealth) * 240;
+
+            const gradient1 = ctx.createLinearGradient(14, 0, 254, 0);
+            gradient1.addColorStop(0, '#FF4500');
+            gradient1.addColorStop(1, '#8B0000');
+            ctx.fillStyle = gradient1;
+            ctx.fillRect(14, 14, healthWidth1, 22);
+
+            const gradient2 = ctx.createLinearGradient(canvas.width - 256, 0, canvas.width - 16, 0);
+            gradient2.addColorStop(0, '#4169E1');
+            gradient2.addColorStop(1, '#00008B');
+            ctx.fillStyle = gradient2;
+            ctx.fillRect(canvas.width - 14 - healthWidth2, 14, healthWidth2, 22);
+
+            drawPixelText(player1.name, 20, 48, 2, '#FF6347');
+            drawPixelText(player2.name, canvas.width - 180, 48, 2, '#00CED1');
+
+            const cd1Ready = player1.specialCooldown <= 0;
+            const cd2Ready = player2.specialCooldown <= 0;
+            drawPixelText('SP:', 140, 48, 2, '#888888');
+            drawPixelText(cd1Ready ? 'OK' : '--', 180, 48, 2, cd1Ready ? '#00FF00' : '#FF0000');
+
+            drawPixelText('SP:', canvas.width - 310, 48, 2, '#888888');
+            drawPixelText(cd2Ready ? 'OK' : '--', canvas.width - 270, 48, 2, cd2Ready ? '#00FF00' : '#FF0000');
+
+            const df1Ready = player1.defendCooldown <= 0 || player1.isDefending;
+            const df2Ready = player2.defendCooldown <= 0 || player2.isDefending;
+            drawPixelText('DEF:', 100, 48, 2, '#888888');
+            drawPixelText(df1Ready ? 'OK' : '--', 150, 48, 2, df1Ready ? '#00FF00' : '#FF0000');
+
+            drawPixelText('DEF:', canvas.width - 350, 48, 2, '#888888');
+            drawPixelText(df2Ready ? 'OK' : '--', canvas.width - 300, 48, 2, df2Ready ? '#00FF00' : '#FF0000');
+        }
+
+        function renderMenu() {
+            renderBackground();
+
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const titleY = 120;
+            drawPixelText('MECH', canvas.width / 2 - 120, titleY, 6, '#FF4500');
+            drawPixelText('CLASH', canvas.width / 2 - 150, titleY + 50, 6, '#00CED1');
+
+            menuBlink += 0.05;
+            if (Math.sin(menuBlink) > 0) {
+                drawPixelText('PRESS SPACE TO START', canvas.width / 2 - 220, 280, 3, '#FFFFFF');
+            }
+
+            drawPixelText('PLAYER 1 - WASD + JKL', canvas.width / 2 - 200, 380, 2, '#FF6347');
+            drawPixelText('MOVE: W/A/D  ATTACK: J  DEFEND: K  SPECIAL: L', canvas.width / 2 - 280, 420, 2, '#888888');
+
+            drawPixelText('PLAYER 2 - ARROWS + 123', canvas.width / 2 - 200, 460, 2, '#00CED1');
+            drawPixelText('MOVE: UP/LEFT/RIGHT  ATTACK: 1  DEFEND: 2  SPECIAL: 3', canvas.width / 2 - 280, 500, 2, '#888888');
+        }
+
+        function renderGameOver() {
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            const winnerColor = winner === 1 ? '#FF6347' : '#00CED1';
+            const winnerName = winner === 1 ? player1.name : player2.name;
+
+            drawPixelText('VICTORY', canvas.width / 2 - 180, 150, 6, winnerColor);
+            drawPixelText(winnerName, canvas.width / 2 - winnerName.length * 12, 230, 4, winnerColor);
+
+            const loser = winner === 1 ? player2 : player1;
+            drawPixelText('DEFEATED', canvas.width / 2 - 150, 310, 4, '#666666');
+
+            menuBlink += 0.05;
+            if (Math.sin(menuBlink) > 0) {
+                drawPixelText('PRESS SPACE TO PLAY AGAIN', canvas.width / 2 - 260, 420, 3, '#FFFFFF');
+            }
+        }
+
+        function resetGame() {
+            player1.x = 150;
+            player1.y = 300;
+            player1.velocityX = 0;
+            player1.velocityY = 0;
+            player1.health = 100;
+            player1.isAttacking = false;
+            player1.isDefending = false;
+            player1.attackCooldown = 0;
+            player1.defendCooldown = 0;
+            player1.specialCooldown = 0;
+            player1.facingRight = true;
+
+            player2.x = 750;
+            player2.y = 300;
+            player2.velocityX = 0;
+            player2.velocityY = 0;
+            player2.health = 100;
+            player2.isAttacking = false;
+            player2.isDefending = false;
+            player2.attackCooldown = 0;
+            player2.defendCooldown = 0;
+            player2.specialCooldown = 0;
+            player2.facingRight = false;
+
+            particles.length = 0;
+            damageNumbers.length = 0;
+            missiles.length = 0;
+            winner = null;
+            gameTime = 99;
+        }
+
+        document.addEventListener('keydown', (e) => {
+            keys[e.code] = true;
+
+            if (e.code === 'Space') {
+                if (gameState === GAME_STATES.MENU) {
+                    gameState = GAME_STATES.PLAYING;
+                    resetGame();
+                } else if (gameState === GAME_STATES.GAME_OVER) {
+                    gameState = GAME_STATES.PLAYING;
+                    resetGame();
+                }
+            }
+
+            if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+                e.preventDefault();
+            }
+        });
+
+        document.addEventListener('keyup', (e) => {
+            keys[e.code] = false;
+        });
+
+        let lastTime = 0;
+        let gameTimer = 0;
+
+        function gameLoop(timestamp) {
+            const deltaTime = timestamp - lastTime;
+            lastTime = timestamp;
+
+            if (shakeDuration > 0) {
+                shakeDuration--;
+                ctx.save();
+                ctx.translate(
+                    Math.random() * shakeIntensity - shakeIntensity / 2,
+                    Math.random() * shakeIntensity - shakeIntensity / 2
+                );
+            }
+
+            if (gameState === GAME_STATES.MENU) {
+                renderMenu();
+            } else if (gameState === GAME_STATES.PLAYING) {
+                gameTimer += deltaTime;
+                if (gameTimer >= 1000) {
+                    gameTimer = 0;
+                    gameTime--;
+                    if (gameTime <= 0) {
+                        if (player1.health > player2.health) {
+                            winner = 1;
+                        } else if (player2.health > player1.health) {
+                            winner = 2;
+                        } else {
+                            winner = Math.random() > 0.5 ? 1 : 2;
+                        }
+                        gameState = GAME_STATES.GAME_OVER;
+                    }
+                }
+
+                player1.update(deltaTime);
+                player2.update(deltaTime);
+
+                if (player1.checkAttackHit(player2)) {
+                    player2.takeDamage(10, player1.x);
+                }
+                if (player2.checkAttackHit(player1)) {
+                    player1.takeDamage(10, player2.x);
+                }
+
+                updateMissiles();
+                updateParticles();
+                updateDamageNumbers();
+
+                renderBackground();
+                renderPlatforms();
+
+                player1.render();
+                player2.render();
+
+                renderMissiles();
+                renderParticles();
+                renderDamageNumbers();
+                renderHUD();
+
+            } else if (gameState === GAME_STATES.GAME_OVER) {
+                renderBackground();
+                renderPlatforms();
+                player1.render();
+                player2.render();
+                renderGameOver();
+            }
+
+            if (shakeDuration > 0) {
+                ctx.restore();
+            }
+
+            requestAnimationFrame(gameLoop);
+        }
+
+        requestAnimationFrame(gameLoop);
+    </script>
+</body>
+</html>
